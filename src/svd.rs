@@ -1,85 +1,228 @@
-use nalgebra_sparse::{na::{linalg::{SVD, QR}, ComplexField, DMatrix, DVector}, CsrMatrix};
-use rand_distr::{num_traits::Float, Distribution, Normal};
+use nalgebra_sparse::{
+    CsrMatrix,
+    convert::serial::convert_csr_dense,
+    na::{
+        ComplexField, DMatrix, DVector, convert,
+        linalg::{QR, SVD},
+    },
+};
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand_distr::{Distribution, Normal, num_traits::Float};
 
+/// Options for the randomized range finder used by [`TruncatedSVD`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TruncatedSVDConfig {
+    /// Number of extra Gaussian samples beyond the requested rank.
+    pub oversampling: usize,
+    /// Number of subspace iterations, with two sparse matrix products per iteration.
+    pub power_iterations: usize,
+    /// Seed for repeatable results. `None` uses the thread-local RNG.
+    pub seed: Option<u64>,
+}
+
+impl Default for TruncatedSVDConfig {
+    fn default() -> Self {
+        Self {
+            oversampling: 10,
+            power_iterations: 2,
+            seed: None,
+        }
+    }
+}
+
+impl TruncatedSVDConfig {
+    /// Uses ten extra samples, two power iterations, and the thread-local RNG.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the number of extra samples. The basis width is capped by the smaller matrix dimension.
+    #[must_use]
+    pub fn with_oversampling(mut self, oversampling: usize) -> Self {
+        self.oversampling = oversampling;
+        self
+    }
+
+    /// Sets the number of re-orthogonalized power iterations. Zero skips subspace iteration.
+    #[must_use]
+    pub fn with_power_iterations(mut self, power_iterations: usize) -> Self {
+        self.power_iterations = power_iterations;
+        self
+    }
+
+    /// Seeds the randomized range finder.
+    #[must_use]
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+
+    fn sample_count(self, rank: usize, min_dim: usize) -> usize {
+        rank.saturating_add(self.oversampling).min(min_dim)
+    }
+}
+
+/// The leading singular components of a sparse matrix.
+///
+/// For an input with shape `m × n` and `r` retained components, `u` has shape
+/// `m × r`, `singular_values` has length `r`, and `v_t` has shape `r × n`.
+///
+/// ```
+/// use nalgebra_sparse::{CsrMatrix, na::DMatrix};
+/// use nalgebra_sparse_linalg::svd::TruncatedSVD;
+///
+/// let dense = DMatrix::from_row_slice(2, 2, &[3.0_f64, 0.0, 0.0, 1.0]);
+/// let sparse = CsrMatrix::from(&dense);
+/// let svd = TruncatedSVD::new(&sparse, 1);
+///
+/// assert_eq!(svd.rank(), 1);
+/// assert_eq!(svd.v_t.shape(), (1, 2));
+/// assert!((svd.reconstruct()[(0, 0)] - 3.0).abs() < 1e-12);
+/// ```
+#[derive(Debug, Clone)]
 pub struct TruncatedSVD<T: ComplexField> {
+    /// Left singular vectors stored as columns.
     pub u: DMatrix<T>,
+    /// Singular values in descending order.
     pub singular_values: DVector<T::RealField>,
+    /// Right singular vectors stored as rows.
+    pub v_t: DMatrix<T>,
+}
+
+impl<T: ComplexField> TruncatedSVD<T> {
+    /// Returns the number of retained singular components, including zero singular values.
+    pub fn rank(&self) -> usize {
+        self.singular_values.len()
+    }
+
+    /// Forms the dense approximation `U Σ Vᵀ` with the shape of the input matrix.
+    pub fn reconstruct(&self) -> DMatrix<T> {
+        let mut scaled_u = self.u.clone();
+        for (mut column, value) in scaled_u.column_iter_mut().zip(self.singular_values.iter()) {
+            column *= T::from_real(value.clone());
+        }
+        scaled_u * &self.v_t
+    }
 }
 
 impl<T: Copy + ComplexField + Float> TruncatedSVD<T> {
-    /// Generates an orthonormal basis for the range of matrix A using randomized range finding.
-    /// This is more efficient than computing the full SVD for large matrices.
+    /// Estimates a basis for the range of `a` using the default configuration.
+    ///
+    /// Returns the first `min(k, a.nrows(), a.ncols())` orthonormal basis columns.
+    /// Use [`Self::range_random_with_config`] to retain the oversampled columns.
     pub fn range_random(a: &CsrMatrix<T>, k: usize) -> DMatrix<T> {
-        // Ensure k doesn't exceed matrix dimensions
-        let k = k.min(a.nrows()).min(a.ncols());
-        
-        // Create a random matrix with k columns for range finding
-        let mut rng = rand::rng();
-        let omega = DMatrix::from_fn(a.ncols(), k, |_, _| {
-            T::from(Normal::new(0.0, 1.0).unwrap().sample(&mut rng)).unwrap()
-        });
-        let y = a * &omega;
-
-        let qr = QR::new(y);
-        qr.q()
+        let q = Self::range_random_with_config(a, k, TruncatedSVDConfig::default());
+        let rank = k.min(q.ncols());
+        q.resize_horizontally(rank, T::zero())
     }
 
-    /// Computes the truncated singular value decomposition of the given matrix.
-    /// This uses a randomized algorithm for efficient computation of the top k singular vectors.
-    /// 
-    /// # Arguments
-    /// * `matrix` - The sparse matrix to decompose
-    /// * `k` - Number of singular values/vectors to compute
-    /// 
-    /// # Returns
-    /// A `TruncatedSVD` containing the top k left singular vectors and singular values
+    /// Estimates an orthonormal basis for the range of `a` by Gaussian sampling
+    /// and re-orthogonalized power iterations (Halko, Martinsson, and Tropp, Algorithm 4.4).
+    ///
+    /// Returns up to `k + config.oversampling` columns, capped by the smaller
+    /// matrix dimension. A zero target rank or empty input returns zero columns.
+    pub fn range_random_with_config(
+        a: &CsrMatrix<T>,
+        k: usize,
+        config: TruncatedSVDConfig,
+    ) -> DMatrix<T> {
+        let min_dim = a.nrows().min(a.ncols());
+        if k == 0 || min_dim == 0 {
+            return DMatrix::zeros(a.nrows(), 0);
+        }
+
+        let samples = config.sample_count(k, min_dim);
+        let omega = match config.seed {
+            Some(seed) => Self::gaussian_matrix(a.ncols(), samples, &mut StdRng::seed_from_u64(seed)),
+            None => Self::gaussian_matrix(a.ncols(), samples, &mut rand::rng()),
+        };
+        let mut q = QR::new(a * &omega).q();
+
+        for _ in 0..config.power_iterations {
+            // Gather Aᵀ Q from the CSR rows without building a sparse transpose.
+            let mut z = DMatrix::<T>::zeros(a.ncols(), samples);
+            for (i, row) in a.row_iter().enumerate() {
+                for (&j, &value) in row.col_indices().iter().zip(row.values()) {
+                    for component in 0..samples {
+                        z[(j, component)] += value * q[(i, component)];
+                    }
+                }
+            }
+            let qz = QR::new(z).q();
+            q = QR::new(a * &qz).q();
+        }
+
+        q
+    }
+
+    fn gaussian_matrix(nrows: usize, ncols: usize, rng: &mut impl Rng) -> DMatrix<T> {
+        let normal = Normal::new(0.0_f64, 1.0).unwrap();
+        DMatrix::from_fn(nrows, ncols, |_, _| convert(normal.sample(rng)))
+    }
+
+    /// Computes the leading `k` singular components using the default configuration.
     pub fn new(matrix: &CsrMatrix<T>, k: usize) -> Self {
+        Self::with_config(matrix, k, TruncatedSVDConfig::default())
+    }
+
+    /// Computes the leading `k` singular components with a reproducible random sample.
+    pub fn with_seed(matrix: &CsrMatrix<T>, k: usize, seed: u64) -> Self {
+        Self::with_config(matrix, k, TruncatedSVDConfig::new().with_seed(seed))
+    }
+
+    /// Computes the leading `k` singular components with the specified range finder options.
+    ///
+    /// Matrices with a smaller dimension of at most 50 and at most 25,000
+    /// entries use a dense SVD, as do requests whose oversampled basis reaches
+    /// the smaller dimension. Other requests compute the SVD of `Qᵀ A` and
+    /// lift its left singular vectors back to the original row space (Halko,
+    /// Martinsson, and Tropp, Algorithm 5.1).
+    ///
+    /// The number of retained components is `min(k, nrows, ncols)`. A zero
+    /// target rank or empty input returns empty factors with the corresponding shapes.
+    pub fn with_config(matrix: &CsrMatrix<T>, k: usize, config: TruncatedSVDConfig) -> Self {
+        let (nrows, ncols) = (matrix.nrows(), matrix.ncols());
+        let min_dim = nrows.min(ncols);
+        let k = k.min(min_dim);
         if k == 0 {
             return Self {
-                u: DMatrix::zeros(matrix.nrows(), 0),
+                u: DMatrix::zeros(nrows, 0),
                 singular_values: DVector::zeros(0),
+                v_t: DMatrix::zeros(0, ncols),
             };
         }
 
-        let nrows = matrix.nrows();
-        let ncols = matrix.ncols();
-        let k = k.min(nrows.min(ncols));
+        let samples = config.sample_count(k, min_dim);
+        let small_matrix = min_dim <= 50 && nrows.saturating_mul(ncols) <= 25_000;
+        let (svd, q) = if small_matrix || samples == min_dim {
+            (SVD::new(convert_csr_dense(matrix), true, true), None)
+        } else {
+            let q = Self::range_random_with_config(matrix, k, config);
+            // Accumulate Qᵀ A directly into the reduced matrix.
+            let mut b = DMatrix::zeros(samples, ncols);
+            for (i, row) in matrix.row_iter().enumerate() {
+                for (&j, &value) in row.col_indices().iter().zip(row.values()) {
+                    for component in 0..samples {
+                        b[(component, j)] += q[(i, component)] * value;
+                    }
+                }
+            }
+            (SVD::new(b, true, true), Some(q))
+        };
 
-        // For small matrices compute the exact SVD on a dense representation
-        if nrows <= 50 && ncols <= 50 {
-            use nalgebra_sparse::convert::serial::convert_csr_dense;
-            let dense = convert_csr_dense(matrix);
-            let svd = SVD::new(dense, true, false);
-            let u_full = svd.u.unwrap();
-            let singular_values = svd.singular_values;
-            let k_actual = k.min(u_full.ncols()).min(singular_values.len());
-            let u = u_full.view_range(.., ..k_actual).into_owned();
-            let singular_values = singular_values.view_range(..k_actual, ..).into_owned();
-            return Self { u, singular_values };
-        }
-
-        // Step 1: Range finding get an orthonormal basis Q for the range of A
-        let q = Self::range_random(matrix, k);
-
-        // Step 2: Project A onto the range of Q to get a smaller matrix B
-        let b = matrix.transpose() * &q;
-
-        // Step 3: Compute the SVD of B^T (which is q^T * A)
-        let svd = SVD::new(b.transpose(), true, false);
-        let u_small = svd.u.unwrap();
-        let singular_values = svd.singular_values;
-
-        // Step 4: The left singular vectors of A are Q * U_small
-        let u = &q * &u_small;
-
-        // Take only the first k columns (in case we got more)
-        let k_actual = k.min(u.ncols()).min(singular_values.len());
-        let u = u.view_range(.., ..k_actual).into_owned();
-        let singular_values = singular_values.view_range(..k_actual, ..).into_owned();
-
+        let u_small = svd.u.expect("SVD computed left singular vectors");
+        let u = u_small.columns(0, k);
         Self {
-            u,
-            singular_values,
+            u: match q {
+                Some(q) => q * u,
+                None => u.into_owned(),
+            },
+            singular_values: svd.singular_values.rows(0, k).into_owned(),
+            v_t: svd
+                .v_t
+                .expect("SVD computed right singular vectors")
+                .rows(0, k)
+                .into_owned(),
         }
     }
 }
@@ -103,6 +246,7 @@ mod tests {
         assert_eq!(svd.u.nrows(), 3);
         assert_eq!(svd.u.ncols(), 2);
         assert_eq!(svd.singular_values.len(), 2);
+        assert_eq!(svd.v_t.shape(), (2, 3));
         
         // Check that singular values are in descending order
         assert!(svd.singular_values[0] >= svd.singular_values[1]);
@@ -145,6 +289,7 @@ mod tests {
         assert_eq!(svd.u.nrows(), 3);
         assert_eq!(svd.u.ncols(), 0);
         assert_eq!(svd.singular_values.len(), 0);
+        assert_eq!(svd.v_t.shape(), (0, 3));
     }
 
     #[test]
@@ -283,18 +428,9 @@ mod tests {
         let a = CsrMatrix::from(&dense_matrix);
 
         let svd = super::TruncatedSVD::new(&a, 2);
-        
-        // Create a rank-2 approximation: A_k = U * Σ * V^T
-        // For this test, we'll just verify the dominant singular values
-        // since we don't compute V in our truncated implementation
-        
-        // The first two singular values should capture most of the matrix energy
-        let first_two_energy: f64 = svd.singular_values.iter().take(2).map(|x| x * x).sum();
-        
-        // For a diagonal matrix with values [4, 3, 2], truncating to k=2 should capture
-        // (16 + 9) / (16 + 9 + 4) = 25/29 ≈ 86% of the energy
-        let energy_ratio = first_two_energy / (4.0*4.0 + 3.0*3.0 + 2.0*2.0);
-        assert!(energy_ratio > 0.8, "Energy ratio {} should be > 0.8", energy_ratio);
+        let mut expected = dense_matrix;
+        expected[(2, 2)] = 0.0;
+        assert!((svd.reconstruct() - expected).norm() < 1e-10);
     }
 
     #[test]
