@@ -21,7 +21,6 @@ use crate::preconditioners::{LinAlgError, LinAlgResult};
 pub(crate) use crate::preconditioners::{IdentityPreconditioner, Preconditioner};
 pub(crate) use nalgebra_sparse::na::{DVector, SimdRealField};
 pub use nalgebra_sparse::{CscMatrix, CsrMatrix};
-pub(crate) use rayon::prelude::*;
 
 /// Sparse matrix operations used by iterative solvers.
 pub trait SpMatVecMul<T: SimdRealField + Copy> {

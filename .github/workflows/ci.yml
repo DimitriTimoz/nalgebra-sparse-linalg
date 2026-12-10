@@ -31,7 +31,15 @@ jobs:
         run: cargo test --doc --verbose
       - name: Run doc tests (all features)
         run: cargo test --doc --all-features --verbose
-      - name: Run Clippy (advisory)
-        run: cargo clippy --all-targets --all-features
+      - name: Run Clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Build docs
+        env:
+          RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --all-features
+      - name: Verify crate packaging
+        run: |
+          cargo package --list
+          cargo package

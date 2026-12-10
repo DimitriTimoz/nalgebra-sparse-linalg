@@ -12,7 +12,7 @@
 
 - **Fast iterative solvers** for large sparse linear systems
 - **Matrix decompositions** including truncated SVD for dimensionality reduction
-- **Compact sparse storage** - iterative solvers work directly on `CsrMatrix` or `CscMatrix`, depending on the solver, without densifying. `TruncatedSVD` converts matrices with at most 50 rows and 50 columns to dense form for exact SVD.
+- **Compact sparse storage** - iterative solvers operate directly on `CsrMatrix` or `CscMatrix` without densifying the system (AMG uses a small dense LU factorization only on its coarsest level). `TruncatedSVD` falls back to dense SVD for small matrices (`min(m, n) <= 50` and `m * n <= 25_000`) or when the oversampled basis spans the smaller dimension.
 - **Generic implementations** over real scalar types (`f32`, `f64`)
 - **Well tested** with unit tests, integration tests and doctests run in CI
 
@@ -24,8 +24,8 @@ Perfect for scientific computing, machine learning, data analysis, and numerical
 - **Jacobi** - Simple iterative solver, parallelized with Rayon for large matrices
 - **Gauss-Seidel** - Usually converges faster than Jacobi on diagonally dominant systems
 - **Successive Over-Relaxation (SOR)** - Relaxation parameter `omega` to tune convergence
-- **Conjugate Gradient (CG)** - For symmetric positive-definite matrices (CSR and CSC)
-- **BiConjugate Gradient (BiCG)** - For general non-symmetric systems (CSR and CSC)
+- **Conjugate Gradient (CG / PCG)** - For symmetric positive-definite matrices (CSR and CSC), including `PreconditionedConjugateGradient` with `JacobiPreconditioner` and `SsorPreconditioner`
+- **BiConjugate Gradient Stabilized (BiCGSTAB / PBiCGSTAB)** - For general non-symmetric systems (CSR and CSC), including `PreconditionedBiCGSTAB`
 - **Algebraic Multigrid (AMG)** - Optional, behind the `amg` feature (see below)
 
 ### Matrix Decompositions
@@ -44,7 +44,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-nalgebra-sparse-linalg = "0.1"
+nalgebra-sparse-linalg = "0.2"
 nalgebra-sparse = "0.10"
 ```
 
@@ -62,7 +62,7 @@ matrix types are shared.
 
 ```toml
 [dependencies]
-nalgebra-sparse-linalg = { version = "0.1", features = ["amg"] }
+nalgebra-sparse-linalg = { version = "0.2", features = ["amg"] }
 ```
 
 ### Solving Linear Systems
@@ -88,12 +88,13 @@ use nalgebra_sparse_linalg::svd::TruncatedSVD;
 // Create or load your data matrix (a `CsrMatrix<f64>`)
 let matrix: CsrMatrix<f64> = /* your sparse matrix */;
 
-// Compute the top 50 left singular vectors and singular values
+// Compute the top 50 singular components
 let svd = TruncatedSVD::new(&matrix, 50);
 
 // Access results
 println!("Singular values: {:?}", svd.singular_values);
 println!("Left singular vectors shape: {:?}", svd.u.shape());
+println!("Right singular vectors (V^T) shape: {:?}", svd.v_t.shape());
 ```
 
 ## Examples
@@ -175,7 +176,8 @@ let svd = TruncatedSVD::new(&sparse_matrix, 100);
 // The result contains:
 // - svd.u: Left singular vectors (1000 x 100)
 // - svd.singular_values: Singular values in descending order (100)
-// Right singular vectors are not computed.
+// - svd.v_t: Right singular vectors stored as rows (100 x 500)
+// - svd.reconstruct(): Dense low-rank approximation U * Sigma * V^T
 ```
 
 #### Principal Component Analysis (PCA) Example
@@ -202,7 +204,7 @@ let svd = TruncatedSVD::new(&sparse_data, n_components);
 // `svd.u` approximates the leading left singular vectors, and
 // `svd.singular_values` gives estimates of the leading singular values.
 // The component scores and explained variance computed from them are estimates.
-// The right singular vectors (the feature loadings) are NOT returned.
+// svd.v_t holds the right singular vectors (feature loadings) as rows.
 ```
 
 ## Use Cases
@@ -261,7 +263,7 @@ Contributions are welcome! Please open an issue or a pull request on
 
 ## Roadmap
 
-- [ ] Preconditioned iterative methods
+- [x] Preconditioned iterative methods (Jacobi and SSOR preconditioners for CG and BiCGSTAB)
 - [ ] Additional matrix decompositions (QR, LU)
 - [ ] GPU acceleration support
 - [ ] Distributed computing capabilities
