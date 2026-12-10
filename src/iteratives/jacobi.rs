@@ -1,296 +1,395 @@
-//! Jacobi iterative solver for sparse linear systems.
+//! Jacobi iteration for sparse linear systems.
 //!
-//! This module provides an implementation of the Jacobi iterative method
-//! for solving linear systems of the form `Ax = b`, where `A` is a sparse matrix.
-//! The Jacobi method is suitable for matrices that are strictly or irreducibly
-//! diagonally dominant. It is implemented generically for types that implement
-//! the required numeric traits and works with CSR (Compressed Sparse Row) matrices.
-//! The method can optionally leverage parallel computation for large matrices using Rayon.
+//! Jacobi uses the previous iterate for every row update. Updates and residual
+//! reduction run in parallel with Rayon when the matrix has at least 50,000
+//! stored entries.
 
-use super::*;
+use nalgebra_sparse::{
+    SparseEntry,
+    na::{DVector, RealField},
+};
+use rayon::prelude::*;
 
-/// Jacobi iterative solver structure
+use crate::preconditioners::{LinAlgError, LinAlgResult};
+
+use super::{CsrMatrix, IterativeSolver, SpMatVecMul, validate_square_system};
+
+/// Jacobi solver for a sparse CSR system.
+///
+/// Initialize again when the matrix changes. A soft reset restarts with a zero
+/// guess and reuses the cached diagonal for the same matrix.
+#[derive(Debug, Clone)]
 pub struct Jacobi<T> {
-    pub x: DVector<T>,
-    pub new_x: DVector<T>,
-    pub inv_diag: Vec<T>,
-    pub tol: T,
+    state: StationaryState<T>,
+    new_x: DVector<T>,
+    tol: T,
+    /// Configured iteration budget.
     pub max_iter: usize,
-    pub iter: usize,
-    pub converged: bool,
 }
 
-impl<T> Jacobi<T>
-where
-    T: SimdRealField + PartialOrd + Send + Sync + Copy,
-{
-    fn use_parallel(a: &CsrMatrix<T>) -> bool {
-        a.nnz() >= 50_000
+impl<T: RealField + Copy> Jacobi<T> {
+    /// Creates a solver with an absolute residual tolerance and iteration budget.
+    pub fn new(tol: T, max_iter: usize) -> Self {
+        Self {
+            state: StationaryState::new(),
+            new_x: DVector::zeros(0),
+            tol,
+            max_iter,
+        }
+    }
+
+    fn run(&mut self, a: &CsrMatrix<T>, b: &DVector<T>, max_iter: usize) -> LinAlgResult<usize> {
+        let use_parallel = a.nnz() >= 50_000;
+        self.state
+            .run(a, b, self.tol, max_iter, use_parallel, |state| {
+                let update = |(i, next): (usize, &mut T)| {
+                    *next = off_diagonal_rhs(a, &state.x, i, b[i]) * state.diagonal[i];
+                };
+                let next = self.new_x.as_mut_slice();
+                if use_parallel {
+                    next.par_iter_mut().enumerate().for_each(update);
+                } else {
+                    next.iter_mut().enumerate().for_each(update);
+                }
+                std::mem::swap(&mut state.x, &mut self.new_x);
+            })
     }
 }
 
-impl<T> IterativeSolver<CsrMatrix<T>, DVector<T>, T> for Jacobi<T>
-where
-    T: SimdRealField + PartialOrd + Send + Sync + Copy,
-{
-    fn init(&mut self, a: &CsrMatrix<T>, _b: &DVector<T>, x0: Option<&DVector<T>>) {
-        let n = a.nrows();
-        self.x = match x0 {
-            Some(x0) => x0.clone(),
-            None => DVector::<T>::zeros(n),
-        };
-        self.new_x = self.x.clone();
-        self.inv_diag = a.diagonal_as_csr().triplet_iter_mut()
-            .map(|(_, _, v)| {
-                if *v < self.tol {
-                    T::zero()
-                } else {
-                    T::one() / *v
-                }
-            }).collect();
-        self.iter = 0;
-        self.converged = false;
+impl<T: RealField + Copy> IterativeSolver<CsrMatrix<T>, DVector<T>, T> for Jacobi<T> {
+    fn init(&mut self, a: &CsrMatrix<T>, b: &DVector<T>, x0: Option<&DVector<T>>) {
+        if self.state.init(a, b, x0, Ok(())) {
+            for diagonal in &mut self.state.diagonal {
+                *diagonal = T::one() / *diagonal;
+            }
+            if self.new_x.len() != a.nrows() {
+                self.new_x = DVector::zeros(a.nrows());
+            }
+        }
     }
 
     fn step(&mut self, a: &CsrMatrix<T>, b: &DVector<T>) -> bool {
-        let n = a.nrows();
-        let use_parallel = Self::use_parallel(a);
-        if use_parallel {
-            self.new_x.as_mut_slice()
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(row_i, new_x_i)| {
-                    if let Some(row) = a.get_row(row_i) {
-                        let mut sigma = b[row_i];
-                        let col_indices = row.col_indices();
-                        let values = row.values();
-                        for (col_i, value) in col_indices.iter().zip(values.iter()) {
-                            if *col_i != row_i {
-                                sigma -= *value * self.x[*col_i];
-                            }
-                        }
-                        if let Some(diag) = self.inv_diag.get(row_i) {
-                            if diag < &self.tol {
-                                *new_x_i = T::zero();
-                            } else {
-                                *new_x_i = sigma * *diag;
-                            }
-                        } else {
-                            *new_x_i = T::zero();
-                        }
-                    }
-                });
-        } else {
-            for row_i in 0..n {
-                if let Some(row) = &a.get_row(row_i) {
-                    let mut sigma = b[row_i];
-                    let col_indices = row.col_indices();
-                    let values = row.values();
-                    for (col_i, value) in col_indices.iter().zip(values.iter()) {
-                        if *col_i != row_i {
-                            sigma -= *value * self.x[*col_i];
-                        }
-                    }
-                    let diag = self.inv_diag.get(row_i);
-                    let diag = match diag {
-                        Some(diag) => diag,
-                        None => return false,
-                    };
-                    if diag < &self.tol {
-                        return false;
-                    }
-                    self.new_x[row_i] = sigma * *diag;
-                }
-            }
-        }
-        let norm_inf = (0..n)
-            .map(|i| (self.x[i] - self.new_x[i]).simd_abs())
-            .reduce(|a, b| if a > b { a } else { b }).unwrap_or(T::zero());
-        std::mem::swap(&mut self.x, &mut self.new_x);
-        self.iter += 1;
-        if norm_inf <= self.tol {
-            self.converged = true;
-            true
-        } else {
-            false
-        }
+        self.run(a, b, 1).is_ok()
+    }
+
+    fn solve_iterations(&mut self, a: &CsrMatrix<T>, b: &DVector<T>, max_iter: usize) -> bool {
+        self.run(a, b, max_iter).is_ok()
     }
 
     fn reset(&mut self) {
-        self.x.fill(T::zero());
-        self.new_x.fill(T::zero());
-        self.iter = 0;
-        self.converged = false;
-    }
-
-    fn hard_reset(&mut self) {
-        self.x = DVector::<T>::zeros(0);
-        self.new_x = DVector::<T>::zeros(0);
-        self.inv_diag.clear();
-        self.iter = 0;
-        self.converged = false;
+        self.state.reset();
     }
 
     fn soft_reset(&mut self) {
-        self.x.fill(T::zero());
-        self.new_x.fill(T::zero());
-        self.iter = 0;
-        self.converged = false;
+        self.state.soft_reset();
+    }
+
+    fn hard_reset(&mut self) {
+        self.state = StationaryState::new();
+        self.new_x = DVector::zeros(0);
     }
 
     fn solution(&self) -> &DVector<T> {
-        &self.x
+        &self.state.x
     }
 
     fn iterations(&self) -> usize {
-        self.iter
+        self.state.iter
     }
 }
 
-/// Solves the linear system `Ax = b` using the Jacobi iterative method.
+/// Solves `Ax = b` using the Jacobi method with a zero initial guess.
 ///
-/// This function initializes the solution vector `x` to zeros.
+/// Returns the solution when `||b - Ax||_inf <= tol` within `max_iter` sweeps.
+/// Returns `None` if the system is invalid or convergence fails.
 ///
-/// # Arguments
-///
-/// * `a` - A reference to a sparse matrix `A` in CSR format.
-/// * `b` - A reference to the right-hand side vector `b`.
-/// * `max_iter` - The maximum number of iterations to perform.
-/// * `tol` - The tolerance for convergence. The iteration stops if the norm of the
-///   difference between successive iterates is less than or equal to `tol`.
-///
-/// # Returns
-///
-/// Returns `Some(DVector<T>)` containing the solution vector if convergence is reached
-/// within `max_iter` iterations, or `None` if the method fails to converge or if a
-/// diagonal element is too close to zero (less than `tol`).
-///
-/// # Type Parameters
-///
-/// * `T` - The scalar type, which must implement `SimdRealField` and `PartialOrd`.
-///   For parallel execution in `solve_with_initial_guess`, `T` must also
-///   implement `Send` and `Sync`.
+/// The scalar type implements [`RealField`] and [`Copy`].
 ///
 /// # Example
 ///
 /// ```
-/// use nalgebra_sparse::{na::DVector, CsrMatrix};
+/// use nalgebra_sparse::{CooMatrix, CsrMatrix, na::DVector};
 /// use nalgebra_sparse_linalg::iteratives::jacobi::solve;
 ///
-/// // Create a 3x3 matrix:
-/// // 4 0 0
-/// // 0 4 0
-/// // 0 0 4
-/// let coo_matrix = nalgebra_sparse::CooMatrix::try_from_triplets(
+/// let a = CsrMatrix::from(&CooMatrix::try_from_triplets(
 ///     3, 3,
-///     vec![0, 1, 2], // row indices
-///     vec![0, 1, 2], // col indices
-///     vec![4.0, 4.0, 4.0] // values
-/// ).unwrap();
-/// let a = CsrMatrix::from(&coo_matrix);
-/// let b = DVector::from_vec(vec![1.0, 2.0, 3.0]);
-/// let result = solve(&a, &b, 100, 1e-10);
-/// assert!(result.is_some());
-/// if let Some(x) = result {
-///     // For A = 4*I, x should be b/4
-///     assert!((x[0] - 0.25f64).abs() < 1e-9f64);
-///     assert!((x[1] - 0.50f64).abs() < 1e-9f64);
-///     assert!((x[2] - 0.75f64).abs() < 1e-9f64);
-/// }
+///     vec![0, 0, 1, 1, 1, 2, 2],
+///     vec![0, 1, 0, 1, 2, 1, 2],
+///     vec![4.0, 1.0, 1.0, 4.0, 1.0, 1.0, 4.0],
+/// ).unwrap());
+/// let b = DVector::from_vec(vec![1.0_f64, 2.0, 3.0]);
+/// let x = solve(&a, &b, 100, 1e-10).unwrap();
+/// let expected = DVector::from_vec(vec![5.0 / 28.0, 2.0 / 7.0, 19.0 / 28.0]);
+/// assert!((&x - expected).amax() < 1e-9);
 /// ```
-pub fn solve<T>(a: &CsrMatrix<T>, b: &DVector<T>, max_iter: usize, tol: T) -> Option<DVector<T>> 
-where 
-    T: SimdRealField + PartialOrd + Send + Sync + Copy
-{
-    let mut solver = Jacobi {
-        x: DVector::<T>::zeros(a.nrows()),
-        new_x: DVector::<T>::zeros(a.nrows()),
-        inv_diag: Vec::new(),
-        tol,
-        max_iter,
-        iter: 0,
-        converged: false,
-    };
-    solver.init(a, b, None);
-    if solver.solve_iterations(a, b, max_iter) {
-        Some(solver.x.clone())
-    } else {
-        None
-    }
+pub fn solve<T: RealField + Copy>(
+    a: &CsrMatrix<T>,
+    b: &DVector<T>,
+    max_iter: usize,
+    tol: T,
+) -> Option<DVector<T>> {
+    try_solve(a, b, max_iter, tol).ok()
 }
 
-/// Solves the linear system `Ax = b` using the Jacobi iterative method,
-/// starting with an initial guess for `x`.
+/// Solves `Ax = b` using the Jacobi method with a zero initial guess.
 ///
-/// This function modifies `x` in place.
+/// # Errors
 ///
-/// # Arguments
+/// Returns [`LinAlgError::DimensionMismatch`] for incompatible dimensions,
+/// [`LinAlgError::Singular`] for a missing, non-finite, or near-zero diagonal,
+/// [`LinAlgError::NonFinite`] for a non-finite iterate or residual, or
+/// [`LinAlgError::MaxIterationsReached`] when the sweep budget is exhausted.
+pub fn try_solve<T: RealField + Copy>(
+    a: &CsrMatrix<T>,
+    b: &DVector<T>,
+    max_iter: usize,
+    tol: T,
+) -> LinAlgResult<DVector<T>> {
+    let mut solver = Jacobi::new(tol, max_iter);
+    solver.init(a, b, None);
+    solver.run(a, b, solver.max_iter)?;
+    Ok(solver.state.x)
+}
+
+/// Refines the initial guess `x` in place using the Jacobi method.
 ///
-/// * `a` - A reference to a sparse matrix `A` in CSR format.
-/// * `b` - A reference to the right-hand side vector `b`.
-/// * `x` - A mutable reference to the initial guess for the solution vector. This vector
-///   will be updated in place with the refined solution.
-/// * `max_iter` - The maximum number of iterations to perform.
-/// * `tol` - The tolerance for convergence. The iteration stops if the norm of the
-///   difference between successive iterates is less than or equal to `tol`.
+/// Returns whether `||b - Ax||_inf <= tol` within `max_iter` sweeps.
+/// If the sweep budget runs out, `x` contains the last iterate.
 ///
-/// # Returns
-///
-/// Returns `true` if convergence is reached within `max_iter` iterations,
-/// or `false` if the method fails to converge or if a diagonal element
-/// is too close to zero (less than `tol`).
-///
-/// # Type Parameters
-///
-/// * `T` - The scalar type, which must implement `SimdRealField`, `PartialOrd`, `Send`, and `Sync`.
-///
-/// # Note
-/// Jacobi is parallelized for large matrices (>= 10,000 rows) using Rayon.
-/// For smaller matrices, it runs sequentially.
-/// The method may not converge if the matrix `A` is not strictly or irreducibly diagonally dominant.
-/// A diagonal entry is considered too small if its absolute value is less than `tol`.
-/// 
 /// # Example
 ///
 /// ```
-/// use nalgebra_sparse::{na::DVector, CsrMatrix};
+/// use nalgebra_sparse::{CooMatrix, CsrMatrix, na::DVector};
 /// use nalgebra_sparse_linalg::iteratives::jacobi::solve_with_initial_guess;
 ///
-/// // Create a 3x3 matrix:
-/// // 4 0 0
-/// // 0 4 0
-/// // 0 0 4
-/// let coo_matrix = nalgebra_sparse::CooMatrix::try_from_triplets(
+/// let a = CsrMatrix::from(&CooMatrix::try_from_triplets(
 ///     3, 3,
-///     vec![0, 1, 2], // row indices
-///     vec![0, 1, 2], // col indices
-///     vec![4.0, 4.0, 4.0] // values
-/// ).unwrap();
-/// let a = CsrMatrix::from(&coo_matrix);
-/// let b = DVector::from_vec(vec![1.0, 2.0, 3.0]);
-/// let mut x = DVector::from_vec(vec![0.0, 0.0, 0.0]); // Initial guess
-/// let converged = solve_with_initial_guess(&a, &b, &mut x, 100, 1e-10);
-/// assert!(converged);
-/// // For A = 4*I, x should be b/4
-/// assert!((x[0] - 0.25f64).abs() < 1e-9f64);
-/// assert!((x[1] - 0.50f64).abs() < 1e-9f64);
-/// assert!((x[2] - 0.75f64).abs() < 1e-9f64);
+///     vec![0, 0, 1, 1, 1, 2, 2],
+///     vec![0, 1, 0, 1, 2, 1, 2],
+///     vec![4.0, 1.0, 1.0, 4.0, 1.0, 1.0, 4.0],
+/// ).unwrap());
+/// let b = DVector::from_vec(vec![1.0_f64, 2.0, 3.0]);
+/// let mut x = DVector::from_element(3, 0.25);
+/// assert!(solve_with_initial_guess(&a, &b, &mut x, 100, 1e-10));
+/// let expected = DVector::from_vec(vec![5.0 / 28.0, 2.0 / 7.0, 19.0 / 28.0]);
+/// assert!((&x - expected).amax() < 1e-9);
 /// ```
-pub fn solve_with_initial_guess<T>(a: &CsrMatrix<T>, b: &DVector<T>, x: &mut DVector<T>, max_iter: usize, tol: T) -> bool
-where 
-    T: SimdRealField + PartialOrd + Send + Sync + Copy
-{
-    let mut solver = Jacobi {
-        x: x.clone(),
-        new_x: DVector::<T>::zeros(a.nrows()),
-        inv_diag: Vec::new(),
-        tol,
-        max_iter,
-        iter: 0,
-        converged: false,
-    };
+pub fn solve_with_initial_guess<T: RealField + Copy>(
+    a: &CsrMatrix<T>,
+    b: &DVector<T>,
+    x: &mut DVector<T>,
+    max_iter: usize,
+    tol: T,
+) -> bool {
+    try_solve_with_initial_guess(a, b, x, max_iter, tol).is_ok()
+}
+
+/// Refines `x` in place and returns the number of sweeps taken on success.
+///
+/// # Errors
+///
+/// Returns the same errors as [`try_solve`]. If the sweep budget is exhausted,
+/// `x` contains the last iterate. Other errors leave `x` unchanged.
+pub fn try_solve_with_initial_guess<T: RealField + Copy>(
+    a: &CsrMatrix<T>,
+    b: &DVector<T>,
+    x: &mut DVector<T>,
+    max_iter: usize,
+    tol: T,
+) -> LinAlgResult<usize> {
+    let mut solver = Jacobi::new(tol, max_iter);
     solver.init(a, b, Some(x));
-    let converged = solver.solve_iterations(a, b, max_iter);
-    *x = solver.x.clone();
-    converged
+    let result = solver.run(a, b, solver.max_iter);
+    if matches!(result, Ok(_) | Err(LinAlgError::MaxIterationsReached)) {
+        *x = solver.state.x;
+    }
+    result
+}
+
+// The stationary solvers share setup and convergence checks. Each solver
+// supplies the row sweep and decides whether to use the cached reciprocals.
+#[derive(Debug, Clone)]
+pub(super) struct StationaryState<T> {
+    pub(super) x: DVector<T>,
+    pub(super) diagonal: Vec<T>,
+    pub(super) iter: usize,
+    residual_buf: DVector<T>,
+    status: Status,
+}
+
+#[derive(Debug, Clone)]
+enum Status {
+    Uninitialized,
+    Invalid(LinAlgError),
+    Running,
+    Converged,
+    NonFinite,
+}
+
+impl<T: RealField + Copy> StationaryState<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            x: DVector::zeros(0),
+            diagonal: Vec::new(),
+            iter: 0,
+            residual_buf: DVector::zeros(0),
+            status: Status::Uninitialized,
+        }
+    }
+
+    pub(super) fn init(
+        &mut self,
+        a: &CsrMatrix<T>,
+        b: &DVector<T>,
+        x0: Option<&DVector<T>>,
+        parameters: LinAlgResult<()>,
+    ) -> bool {
+        self.reset();
+        let checked = validate_square_system(a, b, x0)
+            .and(parameters)
+            .and_then(|()| self.cache_diagonal(a));
+        if let Err(error) = checked {
+            self.status = Status::Invalid(error);
+            return false;
+        }
+
+        let n = a.nrows();
+        if self.x.len() != n {
+            self.x = DVector::zeros(n);
+            self.residual_buf = DVector::zeros(n);
+        }
+        if let Some(x0) = x0 {
+            self.x.copy_from(x0);
+        }
+        self.status = Status::Running;
+        true
+    }
+
+    fn cache_diagonal(&mut self, a: &CsrMatrix<T>) -> LinAlgResult<()> {
+        self.diagonal.reserve(a.nrows());
+        let epsilon = T::default_epsilon();
+        for i in 0..a.nrows() {
+            match a.get_entry(i, i) {
+                Some(SparseEntry::NonZero(&value))
+                    if value.is_finite() && value.abs() > epsilon =>
+                {
+                    self.diagonal.push(value);
+                }
+                _ => return Err(LinAlgError::Singular),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.soft_reset();
+        self.diagonal.clear();
+        self.status = Status::Uninitialized;
+    }
+
+    pub(super) fn soft_reset(&mut self) {
+        self.x.fill(T::zero());
+        self.iter = 0;
+        if matches!(
+            self.status,
+            Status::Running | Status::Converged | Status::NonFinite
+        ) {
+            self.status = Status::Running;
+        }
+    }
+
+    pub(super) fn run(
+        &mut self,
+        a: &CsrMatrix<T>,
+        b: &DVector<T>,
+        tol: T,
+        max_iter: usize,
+        use_parallel: bool,
+        mut sweep: impl FnMut(&mut Self),
+    ) -> LinAlgResult<usize> {
+        match &self.status {
+            Status::Uninitialized => {
+                return Err(LinAlgError::Internal(
+                    "solver has not been initialized".into(),
+                ));
+            }
+            Status::Invalid(error) => return Err(error.clone()),
+            Status::NonFinite => return Err(LinAlgError::NonFinite),
+            Status::Running | Status::Converged => {}
+        }
+        validate_square_system(a, b, Some(&self.x))?;
+
+        if (self.iter == 0 || max_iter == 0 || matches!(self.status, Status::Converged))
+            && self.check_residual(a, b, tol, use_parallel)?
+        {
+            return Ok(self.iter);
+        }
+        for _ in 0..max_iter {
+            sweep(self);
+            self.iter += 1;
+            if self.check_residual(a, b, tol, use_parallel)? {
+                return Ok(self.iter);
+            }
+        }
+        Err(LinAlgError::MaxIterationsReached)
+    }
+
+    fn check_residual(
+        &mut self,
+        a: &CsrMatrix<T>,
+        b: &DVector<T>,
+        tol: T,
+        use_parallel: bool,
+    ) -> LinAlgResult<bool> {
+        a.mul_vec_into(&self.x, &mut self.residual_buf);
+        let residual = |((&x, &ax), &rhs): ((&T, &T), &T)| {
+            let value = (rhs - ax).abs();
+            (x.is_finite() && value.is_finite()).then_some(value)
+        };
+        // A non-finite value makes the entire norm invalid in either reduction.
+        let norm = if use_parallel {
+            self.x
+                .as_slice()
+                .par_iter()
+                .zip(self.residual_buf.as_slice())
+                .zip(b.as_slice())
+                .map(residual)
+                .try_reduce(T::zero, |left, right| Some(left.max(right)))
+        } else {
+            self.x
+                .iter()
+                .zip(self.residual_buf.iter())
+                .zip(b.iter())
+                .map(residual)
+                .try_fold(T::zero(), |max, value| value.map(|value| max.max(value)))
+        };
+        let Some(norm) = norm else {
+            self.status = Status::NonFinite;
+            return Err(LinAlgError::NonFinite);
+        };
+        let converged = norm <= tol;
+        self.status = if converged {
+            Status::Converged
+        } else {
+            Status::Running
+        };
+        Ok(converged)
+    }
+}
+
+#[inline]
+pub(super) fn off_diagonal_rhs<T: RealField + Copy>(
+    a: &CsrMatrix<T>,
+    x: &DVector<T>,
+    i: usize,
+    rhs: T,
+) -> T {
+    let row = a.row(i);
+    let mut sigma = rhs;
+    for (&j, &value) in row.col_indices().iter().zip(row.values()) {
+        if i != j {
+            sigma -= value * x[j];
+        }
+    }
+    sigma
 }
