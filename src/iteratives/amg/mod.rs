@@ -1,54 +1,96 @@
-// https://edoc.unibas.ch/server/api/core/bitstreams/d56e8bdd-9b91-49ec-a8f5-04eff6db51ca/content
-pub mod graph;
+//! Algebraic multigrid (AMG) solver based on classical Ruge-Stüben coarsening.
+//!
+//! The hierarchy is built once by [`level::setup`]: strength-of-connection
+//! graphs, a two-pass Ruge-Stüben coarse/fine splitting, classical
+//! interpolation `P`, restriction `R = P^T` and the Galerkin coarse operator
+//! `R A P`. The coarsest level is factorized with a dense LU. Every V-cycle
+//! smooths with forward (pre) and backward (post) Gauss-Seidel sweeps.
+//!
+//! Convergence is declared when the absolute residual `||A x - b||_inf` drops
+//! to the tolerance.
+//!
+//! Reference: <https://edoc.unibas.ch/server/api/core/bitstreams/d56e8bdd-9b91-49ec-a8f5-04eff6db51ca/content>
+
 pub mod coarsen;
+pub mod graph;
 pub mod interpolate;
-pub mod restrict;
 pub mod level;
+pub mod restrict;
 
-pub(crate) use nalgebra_sparse::na::{DVector, RealField};
-pub(crate) use super::*;
+use nalgebra_sparse::na::{DVector, RealField};
 
-pub(crate) fn rap<N>(
-    r: &CsrMatrix<N>,
-    a: &CsrMatrix<N>,
-    p: &CsrMatrix<N>,
-) -> CsrMatrix<N>
+use super::{CsrMatrix, IterativeSolver, SpMatVecMul, validate_square_system};
+use crate::preconditioners::{LinAlgError, LinAlgResult};
+
+/// Default size below which coarsening stops and the level is solved directly.
+const DEFAULT_COARSE_SIZE: usize = 16;
+
+/// Computes the Galerkin coarse operator `R * A * P`.
+pub fn rap<N>(r: &CsrMatrix<N>, a: &CsrMatrix<N>, p: &CsrMatrix<N>) -> CsrMatrix<N>
 where
     N: RealField + Copy,
 {
-    // Optimized triple product: R * A * P
-    // First compute A * P (often much smaller than computing R * A first)
+    // Compute A * P first, then R * (A * P).
     let ap = a * p;
-    // Then compute R * (A * P)
     r * &ap
 }
 
-pub fn solve_with_initial_guess<T>(a: CsrMatrix<T>, b: &DVector<T>, x: &mut DVector<T>, max_iter: usize, tol: T, theta: T) -> bool
-where 
+/// Writes `A x - b` into `buffer` and returns its infinity norm.
+///
+/// Returns the first non-finite deviation (`NaN` or infinity) if there is one,
+/// so that a diverged iterate never looks converged.
+fn residual_amax<T>(a: &CsrMatrix<T>, x: &DVector<T>, b: &DVector<T>, buffer: &mut DVector<T>) -> T
+where
     T: RealField + Copy,
 {
-    let mut solver = Amg::new(tol, theta, max_iter);
-    solver.init(&a, b, Some(x));
-    let converged = solver.solve_iterations(&a, b, max_iter);
-    *x = solver.x.clone();
-    converged
+    a.mul_vec_into(x, buffer);
+    let mut norm = T::zero();
+    for (r, &bi) in buffer.iter_mut().zip(b.iter()) {
+        *r -= bi;
+        let deviation = r.abs();
+        if norm.is_finite() && (!deviation.is_finite() || deviation > norm) {
+            norm = deviation;
+        }
+    }
+    norm
 }
 
-pub fn solve<T>(a: CsrMatrix<T>, b: &DVector<T>, max_iter: usize, tol: T, theta: T) -> Option<DVector<T>> 
-where 
+/// Solves `A x = b` starting from `x`, overwriting it with the last iterate.
+///
+/// Returns `true` if the residual reached `tol` within `max_iter` V-cycles.
+pub fn solve_with_initial_guess<T>(
+    a: CsrMatrix<T>,
+    b: &DVector<T>,
+    x: &mut DVector<T>,
+    max_iter: usize,
+    tol: T,
+    theta: T,
+) -> bool
+where
     T: RealField + Copy,
 {
-    let mut x = DVector::<T>::zeros(a.nrows());
-    if solve_with_initial_guess(a, b, &mut x, max_iter, tol, theta) {
-        Some(x)
-    } else {
-        None
-    }
+    solve_amg_with_initial_guess(&a, b, x, max_iter, tol, theta)
+}
+
+/// Solves `A x = b` from a zero initial guess.
+///
+/// Returns `None` if the solver did not converge within `max_iter` V-cycles.
+pub fn solve<T>(
+    a: CsrMatrix<T>,
+    b: &DVector<T>,
+    max_iter: usize,
+    tol: T,
+    theta: T,
+) -> Option<DVector<T>>
+where
+    T: RealField + Copy,
+{
+    solve_amg(&a, b, max_iter, tol, theta)
 }
 
 /// AMG (Algebraic Multigrid) solver struct that implements the IterativeSolver trait
 /// for customizable solving with configurable parameters.
-pub struct Amg<T> {
+pub struct Amg<T: RealField> {
     pub x: DVector<T>,
     pub tol: T,
     pub theta: T,
@@ -59,7 +101,9 @@ pub struct Amg<T> {
     pub nu_post: usize,
     pub n_min: usize,
     hierarchy: Option<level::Hierarchy<T>>,
+    workspace: Option<level::Workspace<T>>,
     residual_buffer: DVector<T>,
+    last_residual: T,
 }
 
 impl<T> Amg<T>
@@ -68,19 +112,7 @@ where
 {
     /// Creates a new AMG solver with specified parameters
     pub fn new(tol: T, theta: T, max_iter: usize) -> Self {
-        Self {
-            x: DVector::zeros(0),
-            tol,
-            theta,
-            max_iter,
-            iter: 0,
-            converged: false,
-            nu_pre: 1,
-            nu_post: 1,
-            n_min: 100,
-            hierarchy: None,
-            residual_buffer: DVector::zeros(0),
-        }
+        Self::with_smoothing(tol, theta, max_iter, 1, 1)
     }
 
     /// Creates a new AMG solver with custom smoothing parameters
@@ -94,9 +126,11 @@ where
             converged: false,
             nu_pre,
             nu_post,
-            n_min: 100,
+            n_min: DEFAULT_COARSE_SIZE,
             hierarchy: None,
+            workspace: None,
             residual_buffer: DVector::zeros(0),
+            last_residual: T::zero(),
         }
     }
 
@@ -132,6 +166,7 @@ where
         self.theta = theta;
         // Clear hierarchy to force rebuild with new theta
         self.hierarchy = None;
+        self.workspace = None;
     }
 
     /// Gets the minimum coarse level size
@@ -144,7 +179,7 @@ where
         self.nu_pre
     }
 
-    /// Gets the post-smoothing iterations  
+    /// Gets the post-smoothing iterations
     pub fn post_smoothing(&self) -> usize {
         self.nu_post
     }
@@ -159,10 +194,12 @@ where
         self.hierarchy.as_ref().map_or(0, |h| h.levels.len())
     }
 
-    /// Get residual norm (absolute maximum)
+    /// Get residual norm (absolute maximum) of the current iterate.
+    ///
+    /// Returns `NaN` or infinity if the residual is not finite.
     pub fn residual_norm(&self, a: &CsrMatrix<T>, b: &DVector<T>) -> T {
-        let residual = a * &self.x - b;
-        residual.amax()
+        let mut buffer = DVector::zeros(a.nrows());
+        residual_amax(a, &self.x, b, &mut buffer)
     }
 }
 
@@ -170,7 +207,11 @@ impl<T> IterativeSolver<CsrMatrix<T>, DVector<T>, T> for Amg<T>
 where
     T: RealField + Copy,
 {
-    fn init(&mut self, a: &CsrMatrix<T>, _b: &DVector<T>, x0: Option<&DVector<T>>) {
+    fn init(&mut self, a: &CsrMatrix<T>, b: &DVector<T>, x0: Option<&DVector<T>>) {
+        if validate_square_system(a, b, x0).is_err() {
+            self.hard_reset();
+            return;
+        }
         let n = a.nrows();
         self.x = match x0 {
             Some(x0) => x0.clone(),
@@ -179,51 +220,68 @@ where
         self.residual_buffer = DVector::zeros(n);
         self.iter = 0;
         self.converged = false;
-        
-        // Build the AMG hierarchy
-        self.hierarchy = Some(level::setup(a.clone(), self.theta, self.n_min));
+        self.last_residual = T::zero();
+
+        // Build the AMG hierarchy and its V-cycle scratch space.
+        let hierarchy = level::setup(a.clone(), self.theta, self.n_min);
+        self.workspace = Some(hierarchy.workspace());
+        self.hierarchy = Some(hierarchy);
     }
 
     fn step(&mut self, a: &CsrMatrix<T>, b: &DVector<T>) -> bool {
-        if let Some(ref hierarchy) = self.hierarchy {
-            // Check if we're already converged
-            let current_residual = a * &self.x - b;
-            let residual_norm = current_residual.amax();
-            
-            if residual_norm <= self.tol {
-                self.converged = true;
+        let n = a.nrows();
+        if a.ncols() != n || b.len() != n || self.x.len() != n || self.residual_buffer.len() != n {
+            return false;
+        }
+        let (Some(hierarchy), Some(workspace)) = (self.hierarchy.as_ref(), self.workspace.as_mut())
+        else {
+            return false;
+        };
+
+        // The initial guess may already solve the system.
+        if self.iter == 0 {
+            self.last_residual = residual_amax(a, &self.x, b, &mut self.residual_buffer);
+            self.converged = self.last_residual.is_finite() && self.last_residual <= self.tol;
+            if self.converged || !self.last_residual.is_finite() {
+                return self.converged;
+            }
+        }
+
+        let smoothing = level::Smoothing {
+            nu_pre: self.nu_pre,
+            nu_post: self.nu_post,
+        };
+        hierarchy.vcycle(b, &mut self.x, workspace, smoothing);
+        self.iter += 1;
+
+        let residual_norm = residual_amax(a, &self.x, b, &mut self.residual_buffer);
+        log::debug!("AMG iteration {}: residual norm = {}", self.iter, residual_norm);
+        self.last_residual = residual_norm;
+        self.converged = residual_norm.is_finite() && residual_norm <= self.tol;
+        self.converged
+    }
+
+    fn solve_iterations(&mut self, a: &CsrMatrix<T>, b: &DVector<T>, max_iter: usize) -> bool {
+        if self.hierarchy.is_none()
+            || validate_square_system(a, b, Some(&self.x)).is_err()
+            || self.residual_buffer.len() != b.len()
+        {
+            return false;
+        }
+        if max_iter == 0 {
+            self.last_residual = residual_amax(a, &self.x, b, &mut self.residual_buffer);
+            self.converged = self.last_residual.is_finite() && self.last_residual <= self.tol;
+            return self.converged;
+        }
+        for _ in 0..max_iter {
+            if self.step(a, b) {
                 return true;
             }
-            
-            // Use adaptive tolerance for intermediate iterations
-            let adaptive_tol = self.tol.max(residual_norm * T::from_f64(1e-3).unwrap());
-            
-            // Perform one V-cycle
-            hierarchy.vcycle(
-                0, 
-                b, 
-                &mut self.x, 
-                &mut self.residual_buffer, 
-                adaptive_tol, 
-                self.nu_pre, 
-                self.nu_post
-            );
-            
-            self.iter += 1;
-            
-            // Check convergence after the V-cycle
-            let new_residual = a * &self.x - b;
-            let new_residual_norm = new_residual.amax();
-            println!("Iteration {}: Residual norm = {}", self.iter, new_residual_norm);
-            if new_residual_norm <= self.tol {
-                self.converged = true;
-                true
-            } else {
-                false
+            if !self.last_residual.is_finite() {
+                break;
             }
-        } else {
-            false
         }
+        false
     }
 
     fn reset(&mut self) {
@@ -231,6 +289,7 @@ where
         self.residual_buffer.fill(T::zero());
         self.iter = 0;
         self.converged = false;
+        self.last_residual = T::zero();
         // Keep hierarchy for reuse
     }
 
@@ -239,15 +298,13 @@ where
         self.residual_buffer = DVector::<T>::zeros(0);
         self.iter = 0;
         self.converged = false;
+        self.last_residual = T::zero();
         self.hierarchy = None;
+        self.workspace = None;
     }
 
     fn soft_reset(&mut self) {
-        self.x.fill(T::zero());
-        self.residual_buffer.fill(T::zero());
-        self.iter = 0;
-        self.converged = false;
-        // Keep hierarchy for reuse
+        self.reset();
     }
 
     fn solution(&self) -> &DVector<T> {
@@ -261,37 +318,85 @@ where
 
 /// Convenience function to create an AMG solver with default parameters
 /// and solve the linear system Ax = b.
-pub fn solve_amg<T>(a: &CsrMatrix<T>, b: &DVector<T>, max_iter: usize, tol: T, theta: T) -> Option<DVector<T>> 
-where 
+pub fn solve_amg<T>(
+    a: &CsrMatrix<T>,
+    b: &DVector<T>,
+    max_iter: usize,
+    tol: T,
+    theta: T,
+) -> Option<DVector<T>>
+where
     T: RealField + Copy,
 {
-    let mut solver = Amg::new(tol, theta, max_iter);
-    solver.init(a, b, None);
-    if solver.solve_iterations(a, b, max_iter) {
-        Some(solver.x.clone())
-    } else {
-        None
-    }
+    try_solve_amg(a, b, max_iter, tol, theta).ok()
 }
 
 /// Convenience function to create an AMG solver with default parameters
 /// and solve with an initial guess.
 pub fn solve_amg_with_initial_guess<T>(
-    a: &CsrMatrix<T>, 
-    b: &DVector<T>, 
-    x: &mut DVector<T>, 
-    max_iter: usize, 
-    tol: T, 
-    theta: T
+    a: &CsrMatrix<T>,
+    b: &DVector<T>,
+    x: &mut DVector<T>,
+    max_iter: usize,
+    tol: T,
+    theta: T,
 ) -> bool
-where 
+where
     T: RealField + Copy,
 {
+    if validate_square_system(a, b, Some(x)).is_err() {
+        return false;
+    }
     let mut solver = Amg::new(tol, theta, max_iter);
     solver.init(a, b, Some(x));
     let converged = solver.solve_iterations(a, b, max_iter);
-    *x = solver.x.clone();
+    *x = solver.x;
     converged
+}
+
+/// Like [`solve_amg`], but reports failures as errors.
+///
+/// Reports [`LinAlgError::DimensionMismatch`] for incompatible dimensions,
+/// [`LinAlgError::NonFinite`] for non-finite inputs or iterates, and
+/// [`LinAlgError::MaxIterationsReached`] when the solver exhausts the cycle budget.
+pub fn try_solve_amg<T>(
+    a: &CsrMatrix<T>,
+    b: &DVector<T>,
+    max_iter: usize,
+    tol: T,
+    theta: T,
+) -> LinAlgResult<DVector<T>>
+where
+    T: RealField + Copy,
+{
+    validate_square_system(a, b, None)?;
+    if !a.values().iter().chain(b.iter()).all(|v| v.is_finite()) {
+        return Err(LinAlgError::NonFinite);
+    }
+
+    let mut solver = Amg::new(tol, theta, max_iter);
+    solver.init(a, b, None);
+    if solver.solve_iterations(a, b, max_iter) {
+        Ok(solver.x)
+    } else if !solver.last_residual.is_finite() || solver.x.iter().any(|v| !v.is_finite()) {
+        Err(LinAlgError::NonFinite)
+    } else {
+        Err(LinAlgError::MaxIterationsReached)
+    }
+}
+
+/// Like [`solve`], but reports failures as errors. See [`try_solve_amg`].
+pub fn try_solve<T>(
+    a: CsrMatrix<T>,
+    b: &DVector<T>,
+    max_iter: usize,
+    tol: T,
+    theta: T,
+) -> LinAlgResult<DVector<T>>
+where
+    T: RealField + Copy,
+{
+    try_solve_amg(&a, b, max_iter, tol, theta)
 }
 
 #[cfg(test)]
@@ -300,7 +405,7 @@ mod tests {
 
     use super::*;
     use approx::assert_relative_eq;
-    use nalgebra_sparse::{coo::CooMatrix, csr::CsrMatrix};
+    use nalgebra_sparse::coo::CooMatrix;
 
     /// 1-D Poisson: 2 on the diagonal, −1 on neighbours.
     fn poisson_1d(n: usize) -> CsrMatrix<f64> {
@@ -318,10 +423,9 @@ mod tests {
     #[test]
     fn graph_neighbours() {
         let a = poisson_1d(5);
-        let g = strength_graph(&a, 0.0);           // θ = 0 → full graph
+        let g = strength_graph(&a, 0.0);
         assert_eq!(g[0], [1]);
-        let mut v = g[2].clone(); v.sort();
-        assert_eq!(v, [1, 3]);
+        assert_eq!(g[2], [1, 3]);
     }
 
     #[test]
@@ -418,7 +522,7 @@ mod tests {
         // Test getters
         assert_eq!(solver.tolerance(), 1e-6);
         assert_eq!(solver.theta(), 0.25);
-        assert_eq!(solver.coarse_size(), 100);
+        assert_eq!(solver.coarse_size(), 16);
         assert_eq!(solver.pre_smoothing(), 1);
         assert_eq!(solver.post_smoothing(), 1);
         assert!(!solver.has_converged());
@@ -445,11 +549,91 @@ mod tests {
         solver.init(&a, &b, None);
         
         // After initialization, hierarchy should be built
-        assert!(solver.num_levels() > 0, "Hierarchy should have levels after init");
+        assert!(solver.num_levels() >= 2, "Hierarchy should be multi-level after init");
         
         // Test theta change clears hierarchy
         solver.set_theta(0.1);
         solver.init(&a, &b, None);
-        assert!(solver.num_levels() > 0, "Hierarchy should be rebuilt after theta change");
+        assert!(solver.num_levels() >= 2, "Hierarchy should be rebuilt after theta change");
+    }
+
+    #[test]
+    fn strength_ignores_positive_off_diagonals() {
+        // Row 0 has a negative and a positive off-diagonal: only the negative
+        // one can be strong. Row 1 has no negative entry and falls back to |a_ij|.
+        let mut coo = CooMatrix::new(3, 3);
+        coo.push(0, 0, 4.0);
+        coo.push(0, 1, -1.0);
+        coo.push(0, 2, 3.0);
+        coo.push(1, 0, 3.0);
+        coo.push(1, 1, 4.0);
+        coo.push(1, 2, 1.0);
+        coo.push(2, 0, f64::NAN);
+        coo.push(2, 2, 1.0);
+        let a = CsrMatrix::from(&coo);
+
+        for theta in [0.0, 0.25] {
+            let (s, s_t) = graph::build_strength_graphs(&a, theta);
+            assert_eq!(s[0], [1]);
+            assert_eq!(s[1], [0, 2]);
+            assert!(s[2].is_empty());
+            assert_eq!(s_t[0], [1]);
+            assert_eq!(s_t[1], [0]);
+            assert_eq!(s_t[2], [1]);
+        }
+    }
+
+    #[test]
+    fn every_fine_point_has_a_strong_coarse_neighbour() {
+        let a = poisson_1d(31);
+        let (s, s_t) = graph::build_strength_graphs(&a, 0.25);
+        let (marks, coarse_of) = coarsen::coarsen_with_graphs(&s, &s_t);
+        for (i, m) in marks.iter().enumerate() {
+            match m {
+                Mark::C => assert_ne!(coarse_of[i], usize::MAX),
+                Mark::F => assert!(s[i].iter().any(|&j| marks[j] == Mark::C)),
+                Mark::Unmarked => panic!("point {i} left unmarked"),
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_fine_coupling_promotes_a_coarse_point() {
+        let s = vec![vec![], vec![2, 3], vec![0], vec![]];
+        let s_t = vec![vec![2], vec![], vec![1], vec![1]];
+        let (marks, coarse_of) = coarsen::coarsen_with_graphs(&s, &s_t);
+
+        assert_eq!(marks, [Mark::C, Mark::F, Mark::C, Mark::C]);
+        assert_eq!(coarse_of, [0, usize::MAX, 2, 1]);
+    }
+
+    #[test]
+    fn smoothers_run_exact_sweeps() {
+        let a = poisson_1d(4);
+        let b = DVector::from_vec(vec![1.0; 4]);
+        let inv_diag = vec![0.5; 4];
+        let mut x = DVector::zeros(4);
+        level::smooth_forward(&a, &inv_diag, &b, &mut x, 1);
+        assert_eq!(x.as_slice(), &[0.5, 0.75, 0.875, 0.9375]);
+
+        let mut y = DVector::zeros(4);
+        level::smooth_backward(&a, &inv_diag, &b, &mut y, 1);
+        assert_eq!(y.as_slice(), &[0.9375, 0.875, 0.75, 0.5]);
+    }
+
+    #[test]
+    fn try_solve_reports_errors() {
+        let a = poisson_1d(30);
+        let short = DVector::from_vec(vec![1.0; 29]);
+        assert_eq!(
+            try_solve_amg(&a, &short, 50, 1e-8, 0.25),
+            Err(LinAlgError::DimensionMismatch)
+        );
+        assert_eq!(
+            try_solve_amg(&a, &DVector::from_vec(vec![1.0; 30]), 0, 1e-8, 0.25),
+            Err(LinAlgError::MaxIterationsReached)
+        );
+        let x = try_solve(a.clone(), &DVector::from_vec(vec![1.0; 30]), 50, 1e-8, 0.25).unwrap();
+        assert!((&a * &x - DVector::from_vec(vec![1.0; 30])).amax() <= 1e-8);
     }
 }
