@@ -5,6 +5,13 @@ authors = ["Dimitri Timoz <dimitri.timoz@protonmail.com>"]
 license = "MIT"
 version = "0.1.9"
 edition = "2024"
+rust-version = "1.85"
+readme = "readme.md"
+repository = "https://github.com/DimitriTimoz/nalgebra-sparse-linalg"
+homepage = "https://github.com/DimitriTimoz/nalgebra-sparse-linalg"
+documentation = "https://docs.rs/nalgebra-sparse-linalg"
+keywords = ["sparse", "linear-algebra", "nalgebra", "solver", "svd"]
+categories = ["mathematics", "science", "algorithms"]
 
 [features]
 amg = []
