@@ -40,11 +40,10 @@ fn nnz_per_row_for(n: usize) -> usize {
 
 /// Random sparse CSR parts with **unique, sorted** column indices in every row.
 ///
-/// Columns are sampled without replacement using a `HashSet`, which costs
-/// `O(nrows * nnz_per_row)` instead of shuffling `0..ncols` for every row.
-/// `nnz_per_row` is clamped to `1..=ncols`, so `0` never panics. When
-/// `force_diagonal` is set (square matrices), the diagonal entry is always part
-/// of the pattern and gets a strictly positive value.
+/// Floyd's algorithm uses one random draw per sampled column. Each row stores
+/// between one and `ncols` entries when the matrix has columns. When
+/// `force_diagonal` is set and a row has a diagonal entry, that entry is reserved
+/// and gets a strictly positive value.
 fn random_csr_parts(
     nrows: usize,
     ncols: usize,
@@ -52,7 +51,7 @@ fn random_csr_parts(
     seed: u64,
     force_diagonal: bool,
 ) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
-    let per_row = nnz_per_row.clamp(1, ncols.max(1));
+    let per_row = nnz_per_row.max(1).min(ncols);
     let mut rng = StdRng::seed_from_u64(seed);
     let mut rows = Vec::with_capacity(nrows + 1);
     let mut cols = Vec::with_capacity(nrows * per_row);
@@ -60,18 +59,32 @@ fn random_csr_parts(
 
     rows.push(0);
     for r in 0..nrows {
-        let mut chosen: HashSet<usize> = HashSet::with_capacity(per_row);
         let has_diagonal = force_diagonal && r < ncols;
+        let reserved = usize::from(has_diagonal);
+        let population = ncols - reserved;
+        let sample_count = per_row - reserved;
+        let mut chosen = HashSet::with_capacity(sample_count);
+
+        // A repeated draw selects the upper bound, which has yet to be visited.
+        for upper in (population - sample_count)..population {
+            let j = rng.random_range(0..=upper);
+            if !chosen.insert(j) {
+                chosen.insert(upper);
+            }
+        }
+
+        let row_start = cols.len();
+        // Map the sampled indices back to columns, skipping the reserved diagonal.
+        cols.extend(
+            chosen
+                .into_iter()
+                .map(|j| j + usize::from(has_diagonal && j >= r)),
+        );
         if has_diagonal {
-            chosen.insert(r);
+            cols.push(r);
         }
-        while chosen.len() < per_row.min(ncols) {
-            chosen.insert(rng.random_range(0..ncols));
-        }
-        let mut sorted: Vec<usize> = chosen.into_iter().collect();
-        sorted.sort_unstable();
-        for j in sorted {
-            cols.push(j);
+        cols[row_start..].sort_unstable();
+        for &j in &cols[row_start..] {
             // The diagonal gets a positive magnitude to aid convergence.
             let v = if has_diagonal && j == r {
                 rng.random_range(1.1..3.0)

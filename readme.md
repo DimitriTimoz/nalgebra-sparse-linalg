@@ -12,7 +12,7 @@
 
 - **Fast iterative solvers** for large sparse linear systems
 - **Matrix decompositions** including truncated SVD for dimensionality reduction
-- **Compact sparse storage** - works directly on `CsrMatrix` / `CscMatrix` without densifying
+- **Compact sparse storage** - iterative solvers work directly on `CsrMatrix` or `CscMatrix`, depending on the solver, without densifying. `TruncatedSVD` converts matrices with at most 50 rows and 50 columns to dense form for exact SVD.
 - **Generic implementations** over real scalar types (`f32`, `f64`)
 - **Well tested** with unit tests, integration tests and doctests run in CI
 
@@ -196,8 +196,12 @@ let svd = TruncatedSVD::new(&sparse_data, n_components);
 // a unit-norm direction in sample space. Multiplying column `i` by
 // `svd.singular_values[i]` gives the scores (projections) of the samples on the
 // i-th principal axis.
-// svd.singular_values[i]^2 / (n_samples - 1) is the variance explained by
-// component `i`.
+// svd.singular_values[i]^2 / (n_samples - 1) gives the explained variance for
+// component `i` for the exact SVD.
+// For larger matrices, the randomized SVD uses a low-rank approximation.
+// `svd.u` approximates the leading left singular vectors, and
+// `svd.singular_values` gives estimates of the leading singular values.
+// The component scores and explained variance computed from them are estimates.
 // The right singular vectors (the feature loadings) are NOT returned.
 ```
 
