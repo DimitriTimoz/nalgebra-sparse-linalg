@@ -1,207 +1,193 @@
-use super::*;
+//! Gauss–Seidel iteration for sparse linear systems.
+//!
+//! Each sweep immediately uses the latest value of every variable. The first
+//! sweep runs forward and subsequent sweeps alternate in direction.
 
-struct AlternatingRange {
-    len: usize,
-    reversed: bool,
-    current: usize,
-}
+use nalgebra_sparse::na::{DVector, RealField};
 
-impl AlternatingRange {
-    fn new(len: usize) -> Self {
-        Self {
-            len,
-            reversed: true,
-            current: 0,
-        }
-    }
+use crate::preconditioners::{LinAlgError, LinAlgResult};
 
-    fn is_reversed(&self) -> bool {
-        self.reversed
-    }
-    
-    fn alternate(&mut self) {
-        self.reversed = !self.reversed;
-        self.current = 0;
-    }
-}
+use super::{
+    CsrMatrix, IterativeSolver,
+    jacobi::{StationaryState, off_diagonal_rhs},
+};
 
-impl Iterator for AlternatingRange {
-    type Item = usize;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.current >= self.len {
-            return None;
-        }
-
-        let index = if self.reversed {
-            self.len - 1 - self.current
-        } else {
-            self.current
-        };
-
-        self.current += 1;
-        Some(index)
-    }
-}
-/// Solves the linear system Ax = b using the Gauss-Seidel iterative method.
+/// Alternating-sweep Gauss–Seidel solver for a sparse CSR system.
 ///
-/// The Gauss-Seidel method improves upon Jacobi by immediately using newly computed values
-/// within each iteration, which accelerates convergence for symmetric positive-definite or strictly
-/// diagonally dominant matrices. Returns `Some(x)` if the solution converges within `max_iter`
-/// iterations to the given tolerance `tol`, otherwise returns `None`.
-///
-/// # Arguments
-/// * `a` - Sparse matrix in CSR format
-/// * `b` - Right-hand side vector
-/// * `max_iter` - Maximum number of iterations
-/// * `tol` - Convergence tolerance
-pub fn solve<T>(a: &CsrMatrix<T>, b: &DVector<T>, max_iter: usize, tol: T) -> Option<DVector<T>> 
-where 
-    T: SimdRealField + PartialOrd + Copy
-{
-    let mut solver = GaussSeidel {
-        x: DVector::<T>::zeros(a.nrows()),
-        new_x: DVector::<T>::zeros(a.nrows()),
-        tol,
-        max_iter,
-        iter: 0,
-        converged: false,
-    };
-    solver.init(a, b, None);
-    if solver.solve_iterations(a, b, max_iter) {
-        Some(solver.x.clone())
-    } else {
-        None
-    }
-}
-
-/// Solves the linear system Ax = b using the Gauss-Seidel iterative method,
-/// starting with an initial guess for x.
-///
-/// This function modifies `x` in place. The Gauss-Seidel method improves upon Jacobi
-/// by immediately using newly computed values within each iteration, which accelerates
-/// convergence for symmetric positive-definite or strictly diagonally dominant matrices.
-/// Returns `true` if the solution converges within `max_iter` iterations to the given
-/// tolerance `tol`, otherwise returns `false`.
-///
-/// # Arguments
-/// * `a` - Sparse matrix in CSR format
-/// * `b` - Right-hand side vector
-/// * `x` - Initial guess for the solution vector, modified in place
-/// * `max_iter` - Maximum number of iterations
-/// * `tol` - Convergence tolerance
-pub fn solve_with_initial_guess<T>(a: &CsrMatrix<T>, b: &DVector<T>, x: &mut DVector<T>, max_iter: usize, tol: T) -> bool
-where 
-    T: SimdRealField + PartialOrd + Copy
-{
-    let mut solver = GaussSeidel {
-        x: x.clone(),
-        new_x: DVector::<T>::zeros(a.nrows()),
-        tol,
-        max_iter,
-        iter: 0,
-        converged: false,
-    };
-    solver.init(a, b, Some(x));
-    let converged = solver.solve_iterations(a, b, max_iter);
-    *x = solver.x.clone();
-    converged
-}
-
+/// Initialize again when the matrix changes. A soft reset restarts with a zero
+/// guess and reuses the cached diagonal for the same matrix.
+#[derive(Debug, Clone)]
 pub struct GaussSeidel<T> {
-    pub x: DVector<T>,
-    pub new_x: DVector<T>,
-    pub tol: T,
+    state: StationaryState<T>,
+    tol: T,
+    /// Configured iteration budget.
     pub max_iter: usize,
-    pub iter: usize,
-    pub converged: bool,
 }
 
-impl<T> IterativeSolver<CsrMatrix<T>, DVector<T>, T> for GaussSeidel<T>
-where
-    T: SimdRealField + PartialOrd + Copy,
-{
-    fn init(&mut self, a: &CsrMatrix<T>, _b: &DVector<T>, x0: Option<&DVector<T>>) {
-        let n = a.nrows();
-        self.x = match x0 {
-            Some(x0) => x0.clone(),
-            None => DVector::<T>::zeros(n),
-        };
-        self.new_x = self.x.clone();
-        self.iter = 0;
-        self.converged = false;
+impl<T: RealField + Copy> GaussSeidel<T> {
+    /// Creates a solver with an absolute residual tolerance and iteration budget.
+    pub fn new(tol: T, max_iter: usize) -> Self {
+        Self {
+            state: StationaryState::new(),
+            tol,
+            max_iter,
+        }
+    }
+
+    fn run(&mut self, a: &CsrMatrix<T>, b: &DVector<T>, max_iter: usize) -> LinAlgResult<usize> {
+        self.state.run(a, b, self.tol, max_iter, false, |state| {
+            let rows = 0..a.nrows();
+            let forward = state.iter.is_multiple_of(2);
+            let update = |i| {
+                state.x[i] = off_diagonal_rhs(a, &state.x, i, b[i]) / state.diagonal[i];
+            };
+            if forward {
+                rows.for_each(update);
+            } else {
+                rows.rev().for_each(update);
+            }
+        })
+    }
+}
+
+impl<T: RealField + Copy> IterativeSolver<CsrMatrix<T>, DVector<T>, T> for GaussSeidel<T> {
+    fn init(&mut self, a: &CsrMatrix<T>, b: &DVector<T>, x0: Option<&DVector<T>>) {
+        self.state.init(a, b, x0, Ok(()));
     }
 
     fn step(&mut self, a: &CsrMatrix<T>, b: &DVector<T>) -> bool {
-        let n = a.nrows();
-        let mut range = AlternatingRange::new(n);
-        range.alternate();
-        let is_reversed = range.is_reversed();
-        for row_i in range.by_ref() {
-            if let Some(row) = &a.get_row(row_i) {
-                let mut sigma = b[row_i];
-                let col_indices = row.col_indices();
-                let values = row.values();
-                for (col_i, value) in col_indices.iter().zip(values.iter()) {
-                    let x_val = if *col_i < row_i && !is_reversed {
-                        self.new_x[*col_i]
-                    } else {
-                        self.x[*col_i]
-                    };
-                    if *col_i != row_i {
-                        sigma -= *value * x_val;
-                    }
-                }
-                let diag = a.get_entry(row_i, row_i).map(|v| v.into_value());
-                let diag = match diag {
-                    Some(diag) => diag,
-                    None => return false,
-                };
-                if diag < self.tol {
-                    return false;
-                }
-                self.new_x[row_i] = sigma / diag;
-            }
-        }
-        let norm = self.x.iter().zip(self.new_x.iter()).fold(T::zero(), |m, (x_i, new_x_i)| {
-            m + (*x_i - *new_x_i).simd_norm1()
-        });
-        std::mem::swap(&mut self.x, &mut self.new_x);
-        self.iter += 1;
-        if norm <= self.tol {
-            self.converged = true;
-            true
-        } else {
-            false
-        }
+        self.run(a, b, 1).is_ok()
+    }
+
+    fn solve_iterations(&mut self, a: &CsrMatrix<T>, b: &DVector<T>, max_iter: usize) -> bool {
+        self.run(a, b, max_iter).is_ok()
     }
 
     fn reset(&mut self) {
-        self.x.fill(T::zero());
-        self.new_x.fill(T::zero());
-        self.iter = 0;
-        self.converged = false;
-    }
-
-    fn hard_reset(&mut self) {
-        self.x = DVector::<T>::zeros(0);
-        self.new_x = DVector::<T>::zeros(0);
-        self.iter = 0;
-        self.converged = false;
+        self.state.reset();
     }
 
     fn soft_reset(&mut self) {
-        self.x.fill(T::zero());
-        self.new_x.fill(T::zero());
-        self.iter = 0;
-        self.converged = false;
+        self.state.soft_reset();
+    }
+
+    fn hard_reset(&mut self) {
+        self.state = StationaryState::new();
     }
 
     fn solution(&self) -> &DVector<T> {
-        &self.x
+        &self.state.x
     }
 
     fn iterations(&self) -> usize {
-        self.iter
+        self.state.iter
     }
+}
+
+/// Solves `Ax = b` using alternating Gauss–Seidel sweeps with a zero initial guess.
+///
+/// Returns the solution when `||b - Ax||_inf <= tol` within `max_iter` sweeps.
+/// Returns `None` if the system is invalid or convergence fails.
+///
+/// The scalar type implements [`RealField`] and [`Copy`].
+///
+/// # Example
+///
+/// ```
+/// use nalgebra_sparse::{CooMatrix, CsrMatrix, na::DVector};
+/// use nalgebra_sparse_linalg::iteratives::gauss_seidel::solve;
+///
+/// let a = CsrMatrix::from(&CooMatrix::try_from_triplets(
+///     3, 3,
+///     vec![0, 0, 1, 1, 1, 2, 2],
+///     vec![0, 1, 0, 1, 2, 1, 2],
+///     vec![4.0, 1.0, 1.0, 4.0, 1.0, 1.0, 4.0],
+/// ).unwrap());
+/// let b = DVector::from_vec(vec![1.0_f64, 2.0, 3.0]);
+/// let x = solve(&a, &b, 100, 1e-10).unwrap();
+/// let expected = DVector::from_vec(vec![5.0 / 28.0, 2.0 / 7.0, 19.0 / 28.0]);
+/// assert!((&x - expected).amax() < 1e-9);
+/// ```
+pub fn solve<T: RealField + Copy>(
+    a: &CsrMatrix<T>,
+    b: &DVector<T>,
+    max_iter: usize,
+    tol: T,
+) -> Option<DVector<T>> {
+    try_solve(a, b, max_iter, tol).ok()
+}
+
+/// Solves `Ax = b` using alternating Gauss–Seidel sweeps with a zero initial guess.
+///
+/// # Errors
+///
+/// Returns [`LinAlgError::DimensionMismatch`] for incompatible dimensions,
+/// [`LinAlgError::Singular`] for a missing, non-finite, or near-zero diagonal,
+/// [`LinAlgError::NonFinite`] for a non-finite iterate or residual, or
+/// [`LinAlgError::MaxIterationsReached`] when the sweep budget is exhausted.
+pub fn try_solve<T: RealField + Copy>(
+    a: &CsrMatrix<T>,
+    b: &DVector<T>,
+    max_iter: usize,
+    tol: T,
+) -> LinAlgResult<DVector<T>> {
+    let mut solver = GaussSeidel::new(tol, max_iter);
+    solver.init(a, b, None);
+    solver.run(a, b, solver.max_iter)?;
+    Ok(solver.state.x)
+}
+
+/// Refines the initial guess `x` in place using alternating Gauss–Seidel sweeps.
+///
+/// Returns whether `||b - Ax||_inf <= tol` within `max_iter` sweeps.
+/// If the sweep budget runs out, `x` contains the last iterate.
+///
+/// # Example
+///
+/// ```
+/// use nalgebra_sparse::{CooMatrix, CsrMatrix, na::DVector};
+/// use nalgebra_sparse_linalg::iteratives::gauss_seidel::solve_with_initial_guess;
+///
+/// let a = CsrMatrix::from(&CooMatrix::try_from_triplets(
+///     3, 3,
+///     vec![0, 0, 1, 1, 1, 2, 2],
+///     vec![0, 1, 0, 1, 2, 1, 2],
+///     vec![4.0, 1.0, 1.0, 4.0, 1.0, 1.0, 4.0],
+/// ).unwrap());
+/// let b = DVector::from_vec(vec![1.0_f64, 2.0, 3.0]);
+/// let mut x = DVector::from_element(3, 0.25);
+/// assert!(solve_with_initial_guess(&a, &b, &mut x, 100, 1e-10));
+/// let expected = DVector::from_vec(vec![5.0 / 28.0, 2.0 / 7.0, 19.0 / 28.0]);
+/// assert!((&x - expected).amax() < 1e-9);
+/// ```
+pub fn solve_with_initial_guess<T: RealField + Copy>(
+    a: &CsrMatrix<T>,
+    b: &DVector<T>,
+    x: &mut DVector<T>,
+    max_iter: usize,
+    tol: T,
+) -> bool {
+    try_solve_with_initial_guess(a, b, x, max_iter, tol).is_ok()
+}
+
+/// Refines `x` in place and returns the number of sweeps taken on success.
+///
+/// # Errors
+///
+/// Returns the same errors as [`try_solve`]. If the sweep budget is exhausted,
+/// `x` contains the last iterate. Other errors leave `x` unchanged.
+pub fn try_solve_with_initial_guess<T: RealField + Copy>(
+    a: &CsrMatrix<T>,
+    b: &DVector<T>,
+    x: &mut DVector<T>,
+    max_iter: usize,
+    tol: T,
+) -> LinAlgResult<usize> {
+    let mut solver = GaussSeidel::new(tol, max_iter);
+    solver.init(a, b, Some(x));
+    let result = solver.run(a, b, solver.max_iter);
+    if matches!(result, Ok(_) | Err(LinAlgError::MaxIterationsReached)) {
+        *x = solver.state.x;
+    }
+    result
 }
